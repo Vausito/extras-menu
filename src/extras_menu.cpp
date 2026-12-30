@@ -12,7 +12,7 @@
 #include <cstring>
 #include "vise/game_ui.hpp"
 
-static const char NAME[] = "Extras Menu", VERSION[] = "1.0.0", AUTHOR[] = "Vausito", ROW[] = "Extras";
+static const char NAME[] = "Extras Menu", VERSION[] = "1.0.2", AUTHOR[] = "Vausito", ROW[] = "Extras";
 static const double ASK_AGAIN_SECONDS = 5.0;   // between two tries to add the row
 static const uint64_t PRESS_MS = 5000;         // a press on our row opens the screen within this time, or is forgotten
 
@@ -283,13 +283,25 @@ enum { LOWER, TWICE, ALL, WAIT }; static int g_question = LOWER;
 static int g_start[SETTINGS]; static u64 g_moved[SETTINGS];  // lists: the last choice the player stopped on; when it moved since, 0: it has not
 static bool g_yes = false;  // said once: good until the screen is closed
 static u64 g_closed = 0;    // when the last alert went away: the press that answered it is not for the row behind
+static int g_wait = -1;     // the row that listens for a key, -1: none
 static void close_alert() {
     const u64 h = g_alert; g_alert = 0; if (!h) return;
     g_closed = GetTickCount64();
     __try { if (void* const all = fn<void* (*)()>(ALERTS)()) fn<void (*)(void*, u64)>(ALERT_REMOVE)(all, h); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
+static bool other_alert() {  // the game has an alert of its own on screen (not one of ours): number at +0x14, list at +0x18, 0x58 bytes each, handle first
+    __try {
+        void* const all = fn<void* (*)()>(ALERTS)(); if (!all) return false;
+        const u32 n = get<u32>((u64)all + 0x14); const u64 list = get<u64>((u64)all + 0x18);
+        if (!list || n > 32) return false;
+        for (u32 i = 0; i < n; i++) if (get<u64>(list + i * 0x58ull) != g_alert) return true;
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 static bool ask(int question, int i, const char* body) {
     static const int TEXT[][3] = {{T_ASK, T_YES, T_NO}, {T_TWICE, T_BOTH, T_BACK}, {T_ALL, T_ALL_YES, T_ALL_NO}, {T_PRESS_KEY, -1, T_CANCEL}}; const int* const t = TEXT[question];
+    if (g_alert) close_alert();  // one alert of ours on screen at a time
+    if (g_wait >= 0 && question != WAIT) { say("%s: cancelled", SETTING[g_wait].name); g_wait = -1; }
     const u32 title = g_text[question == WAIT && is_pad(i) ? T_PRESS_PAD : t[0]];
     const Buttons b{{t[1] < 0 ? 0 : g_text[t[1]], g_text[t[2]]}, 0, {}}; g_question = question; g_asked = i; g_alert = 0;
     __try { if (void* const all = fn<void* (*)()>(ALERTS)()) g_alert = fn<u64 (*)(void*, u32, const char*, const void*, u8, u32)>(ALERT_PUSH)(all, title, body, &b, 0, ART); } __except (EXCEPTION_EXECUTE_HANDLER) { g_alert = 0; }
@@ -340,17 +352,10 @@ static int g_rows[SETTINGS], g_shown = 0;  // the settings of the tab on screen,
 static bool ours(void* screen) { return screen == g_screen && our_tab(get<u32>((u64)screen + S_ROWS_TAB)) >= 0; }
 static void restore(int i) { if (!g_alert) { say("restore %s", SETTING[i].name); set(i, normal(i)); moved(i); } }
 static void put_back_all() { for (int k = 0; k < g_shown; k++) restore(g_rows[k]); }
-static void restore_all(void* screen) {  // buttons the player picked are not thrown away without a yes
+static void restore_all(void* screen) {  // the game asks first, with its own alert, then calls us: remettre, sans nouvelle question
     if (!ours(screen)) return o_restore_all(screen);
-    static char body[600]; char now[256] = "", then[256] = ""; bool other = false, list = false; if (g_alert) return;
-    for (int k = 0; k < g_shown; k++) if (const int i = g_rows[k]; SETTING[i].list) {
-        const auto add = [&](char (&t)[256], int v) { const size_t n = strlen(t); snprintf(t + n, sizeof t - n, "%s%s", n ? ", " : "", shown_word(i, v)); };
-        list = true; other |= g_value[i] != normal(i); add(now, g_value[i]); add(then, normal(i));
-    }
-    if (!list) return put_back_all();
-    if (!other) { say("restore all: nothing to restore"); return; }
-    snprintf(body, sizeof body, "Your buttons now: %s. They become: %s.", now, then);
-    say("restore all? %s", ask(ALL, -1, body) ? "asked" : "the question could not be shown: nothing changes");
+    if (g_alert) return;
+    say("restore all"); put_back_all();
 }
 // The same button in two rows: asked once the player stops on it (going past it must not stop them), or leaves the row.
 static const u64 STOPS_MS = 800;
@@ -382,7 +387,7 @@ static u32 pad_buttons() {  // bit n: the n-th button of our list
 static const int PAD_A = 1, PAD_B = 2, ESC = -1;
 static const u64 WAIT_MS = BENCH ? 4000 : 10000, QUIET_MS = 200;
 static std::recursive_mutex g_wait_lock;
-static int g_wait = -1, g_heard = 0; static bool g_armed = false;       // the row that waits; what was pressed; everything let go since the alert came
+static int g_heard = 0; static bool g_armed = false;       // what was pressed; everything let go since the alert came
 static u64 g_wait_from = 0, g_key_at = 0, g_pad_from = 0, g_heard_at = 0, g_updated = 0;  // last time a key was down (its pad button may linger); since when a pad button is down
 static void wait_over(const char* why) {
     std::lock_guard<std::recursive_mutex> l(g_wait_lock); const int i = g_wait; g_wait = -1; close_alert(); if (i < 0) return;
@@ -414,10 +419,12 @@ static void listen(const char* who) {
     if (now - g_pad_from >= 30) for (int n = 1; n < PADS && !g_heard; n++) if (mine >> n & 1) g_heard = n, g_heard_at = now;
 }
 static bool g_accept = true;  // Space, Enter or A is down
+static u64 g_other = 0;       // when an alert of the game (not ours) was last seen on screen
 static void start_listening(u32 at) {
     static u64 click = 0; const u64 now = GetTickCount64(); const bool front = in_front(); if (front && down(VK_LBUTTON)) click = now;  // a click on an arrow is no "A"
+    const bool other = other_alert(); if (other) g_other = now;
     const bool is = front && (down(VK_SPACE) || down(VK_RETURN) || pad_buttons() >> PAD_A & 1), edge = is && !g_accept; g_accept = is;
-    if (edge && !g_alert && now - g_closed > 300 && now - click > 300 && at < (u32)g_shown && SETTING[g_rows[at]].list) wait_for(g_rows[at]);
+    if (edge && !g_alert && !other && now - g_closed > 300 && now - g_other > 300 && now - click > 300 && at < (u32)g_shown && SETTING[g_rows[at]].list) wait_for(g_rows[at]);
 }
 static void update(void* screen) {
     o_update(screen); g_updated = GetTickCount64(); listen("screen"); if (!ours(screen)) return;
@@ -603,22 +610,76 @@ static void press_a(void* screen) {
     say("A on a line of text: nothing to do");
 }
 
+// The 8 functions VISE 1.2 uses for its settings pages, and the 2 it leaves free. VISE 1.2 hooks its 8 before it loads
+// the mods, so at init the 8 functions would no longer look like the ones we know. VISE calls vise_plugin_start_early
+// before its own hooks: there we put ours in first, with vise_core_early_register_hook_v1 (VISE 1.1.0 and later).
+// VISE then keeps our hooks behind its own. Older VISE has no such function: the hooks go in at init, as before.
+static const bool EARLY[HOOKS] = {true, true, true, false, true, false, true, true, true, true};
+static void* const HOOK_TO[HOOKS] = {(void*)fill_tabs, (void*)fill_rows, (void*)press_a, (void*)message, (void*)changed, (void*)answer, (void*)restore_all, (void*)restore_one, (void*)to_text, (void*)update};
+static void** const HOOK_FROM[HOOKS] = {(void**)&o_fill_tabs, (void**)&o_fill_rows, (void**)&o_press, (void**)&o_message, (void**)&o_changed, (void**)&o_answer, (void**)&o_restore_all, (void**)&o_restore_one, (void**)&o_to_text, (void**)&o_update};
+static u32 g_early_id[HOOKS];
+static bool g_early_done = false;   // our 8 hooks are in, before VISE's own
+static bool g_log_open = false;
+typedef struct vise_early_hook_desc_v1 {   // as in VISE's core_dll.cpp, not in its public header
+    uint32_t size, flags; uint64_t target_rva; void* detour; void** original; const uint8_t* expected; uint32_t expected_len, reserved;
+} vise_early_hook_desc_v1;
+typedef int (VISE_CALL * early_register_fn)(const vise_early_hook_desc_v1*, uint32_t*);
+typedef int (VISE_CALL * early_unregister_fn)(uint32_t);
+static void open_log() {   // the log of the game before goes to .old, once
+    if (g_log_open) return; g_log_open = true;
+    if (g_log[0]) { char old[MAX_PATH + 8]; snprintf(old, sizeof old, "%s.old", g_log); MoveFileExA(g_log, old, MOVEFILE_REPLACE_EXISTING); }
+}
+static void early_remove() {
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    const auto un = core ? (early_unregister_fn)GetProcAddress(core, "vise_core_early_unregister_hook_v1") : nullptr;
+    for (int k = 0; k < HOOKS; k++) if (g_early_id[k]) { if (un) un(g_early_id[k]); g_early_id[k] = 0; }
+    g_early_done = false;
+}
+static bool bytes_are(u64 base, int k) { u8 b[16]; return peek(base + SITE[k].rva, b, 16) && !memcmp(b, SITE[k].bytes, 16); }
+#define VISE_PLUGIN_START_EARLY VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT void VISE_CALL vise_plugin_start_early
+VISE_PLUGIN_START_EARLY(const vise_target_image_info_v1* image) {
+    if (!image || !image->base_address || image->image_size < 16) return;
+    open_log();
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    const auto reg = core ? (early_register_fn)GetProcAddress(core, "vise_core_early_register_hook_v1") : nullptr;
+    if (!reg) return;   // VISE before 1.1.0: the hooks go in at init, as before
+    g_game = image->base_address;   // the hooks may run before init: the addresses of the game are already at hand
+    for (int k = 0; k < HOOKS; k++) if (EARLY[k] && !bytes_are(g_game, k)) { say("early hooks not used: %s is not the game function we know", SITE[k].what); return; }
+    for (int k = 0; k < HOOKS; k++) if (EARLY[k]) {
+        vise_early_hook_desc_v1 d{}; d.size = sizeof d; d.target_rva = SITE[k].rva; d.detour = HOOK_TO[k]; d.original = HOOK_FROM[k]; d.expected = SITE[k].bytes; d.expected_len = 16;
+        const int s = reg(&d, &g_early_id[k]);
+        if (s == VISE_OK && g_early_id[k]) continue;
+        g_early_id[k] = 0; say("early hook refused (%s): %s", SITE[k].what, vise_status_name((vise_status_t)s));
+        early_remove(); return;
+    }
+    g_early_done = true; say("branches posed before VISE (8 functions)");
+}
+
 // All or nothing: with one unknown function or one refused hook, no row is added and the game stays as it is.
 static bool prepare() {
     int32_t hooks = 0; vise_target_image_info_v1 i{}; i.size = sizeof i;
     if (g_host->target_image(g_host->ctx, &i) != VISE_OK || !i.base_address) { say("game not recognised by VISE"); return false; }
     g_game = i.base_address;
-    for (const Site& s : SITE) { u8 b[16]; if (!peek(g_game + s.rva, b, 16) || (!BENCH && memcmp(b, s.bytes, 16))) { say("not the game version this mod knows (%s)", s.what); return false; } }
+    for (int k = 0; k < SITES; k++) {
+        if (k < HOOKS && EARLY[k] && g_early_done) continue;  // already in before VISE, and VISE keeps them behind it
+#if BENCH
+        if (k >= HOOKS) continue;                              // the bench stand-ins for the functions we only call
+#endif
+        const Site& s = SITE[k]; u8 b[16]; const bool read = peek(g_game + s.rva, b, 16);
+        if (read && !memcmp(b, s.bytes, 16)) continue;
+        say(read && b[0] == 0xE9 ? "VISE already uses this function (%s)" : "not the game version this mod knows (%s)", s.what);
+        return false;
+    }
     if (g_host->query_capability(g_host->ctx, {"hooks", 5}, &hooks) != VISE_OK || !hooks) { say("this VISE has no hooks to give"); return false; }
-    static vise_handle_t handle[HOOKS];
-    void* const to[HOOKS] = {(void*)fill_tabs, (void*)fill_rows, (void*)press_a, (void*)message, (void*)changed, (void*)answer, (void*)restore_all, (void*)restore_one, (void*)to_text, (void*)update};
-    void** const from[HOOKS] = {(void**)&o_fill_tabs, (void**)&o_fill_rows, (void**)&o_press, (void**)&o_message, (void**)&o_changed, (void**)&o_answer, (void**)&o_restore_all, (void**)&o_restore_one, (void**)&o_to_text, (void**)&o_update};
+    vise_handle_t handle[HOOKS], done[HOOKS]; int nd = 0;
     for (int k = 0; k < HOOKS; k++) {
-        vise_hook_desc_v1 d{}; d.size = sizeof d; d.target_rva = SITE[k].rva; d.detour = to[k]; d.original = from[k]; d.expected = SITE[k].bytes; d.expected_len = 16;
+        if (EARLY[k] && g_early_done) continue;
+        vise_hook_desc_v1 d{}; d.size = sizeof d; d.target_rva = SITE[k].rva; d.detour = HOOK_TO[k]; d.original = HOOK_FROM[k]; d.expected = SITE[k].bytes; d.expected_len = 16;
         const vise_status_t s = g_host->register_hook(g_host->ctx, &d, &handle[k]);
-        if (s == VISE_OK) continue;
+        if (s == VISE_OK) { done[nd++] = handle[k]; continue; }
         say("hook refused (%s): %s", SITE[k].what, vise_status_name(s));
-        while (k-- > 0) g_host->unregister_hook(g_host->ctx, handle[k]);
+        while (nd-- > 0) g_host->unregister_hook(g_host->ctx, done[nd]);
+        if (g_early_done) early_remove();  // all or nothing
         return false;
     }
     say("game known, hooks in"); return true;
@@ -687,15 +748,19 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (one && GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(one); return VISE_ERR_ALREADY_REGISTERED; }
     info->size = sizeof *info; info->abi_major = VISE_ABI_MAJOR; info->abi_minor = VISE_ABI_MINOR;
     info->name = {NAME, sizeof NAME - 1}; info->version = {VERSION, sizeof VERSION - 1}; info->author = {AUTHOR, sizeof AUTHOR - 1};
-    g_host = host; make_words();
-    if (g_log[0]) { char old[MAX_PATH + 8]; snprintf(old, sizeof old, "%s.old", g_log); MoveFileExA(g_log, old, MOVEFILE_REPLACE_EXISTING); }  // the log of the game before
+    g_host = host; make_words(); open_log();
     say("%s %s, VISE ABI %u.%u", NAME, VERSION, host->abi_major, host->abi_minor);
-    if (!(g_ready = prepare())) { say("nothing added"); return VISE_OK; }
+    if (!(g_ready = prepare())) { if (g_early_done) early_remove(); say("nothing added"); return VISE_OK; }
     add_row();  // now, not later: the game builds its pause menu once, the first time it opens
     const vise_status_t s = host->register_tick(host->ctx, on_tick, nullptr, &g_tick);
     if (s != VISE_OK) say("no tick from VISE (%s): the row will open the game's Settings", vise_status_name(s));
     return VISE_OK;
 }
+
+#if BENCH
+// What the bench needs: the addresses and first bytes of the game functions, to stand the fake game up as the real one.
+extern "C" __declspec(dllexport) int banc_site(int k, u32* rva, u8* bytes) { if (k < 0 || k >= SITES) return 0; *rva = SITE[k].rva; memcpy(bytes, SITE[k].bytes, 16); return 1; }
+#endif
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
     if (why == DLL_PROCESS_ATTACH) {

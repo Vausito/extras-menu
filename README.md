@@ -4,7 +4,7 @@ GTA VI single-player mod (VISE plugin), for game v1.0.2.1.
 
 ![Extras Menu](screenshots/cover.png)
 
-**Download:** see [Releases](../../releases) (`Extras-Menu-1.0.0.zip`, with checksums).
+**Download:** see [Releases](../../releases) (`Extras-Menu-1.0.2.zip`, with checksums).
 
 ![Extras in the pause menu](screenshots/extras-in-pause-menu.jpg)
 
@@ -37,7 +37,8 @@ No game file is modified, and this download contains no game files or assets.
 ## Requirements
 
   * GTA VI v1.0.2.1, played on PC with a runner that loads VISE.
-  * VISE. Tested in game with VISE 0.9.7 and 0.9.8. Older versions are not tested.
+  * VISE. Tested in game with VISE 0.9.7, 0.9.8, 1.0.0 and 1.2.1. Other
+    versions are not tested.
   * At least one of these mods: More Saved Outfits and Rename, Extended Trunk
     Outfits, Hair Control.
   * Your own copy of the game.
@@ -75,7 +76,8 @@ By hand:
     remove, the next time the game saves. The menu asks first.
   * Before lowering the number of hats, masks and glasses, take the extra ones out
     of the trunk.
-  * "Restore Default" and "Restore All" put back the settings the mods come with.
+  * "Restore Default" puts back the default of the setting. "Restore All" puts
+    back the defaults of the tab; the game asks you first.
   * While it listens for a key, Esc cancels, and so does waiting 10 seconds. To
     choose a key or button it keeps for itself (Esc, or B / Circle on the
     controller), use the list, or the .txt file if it is not in the list.
